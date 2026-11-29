@@ -1,13 +1,16 @@
-// Test helper: a fake Migadu API (https://api.migadu.com/v1 as documented on 2024-12-09, plus the list wrappers that
-// third-party clients rely on), with HTTP Basic logins, Migadu's 403 "Request forbidden by administrative rules" when
-// requests come too fast, and switches for the reported HTTP 500 on DELETE and for transient gateway errors.
+// Test helper: a fake Migadu API (https://api.migadu.com/v1 as documented on 2024-12-09, with the answers seen on the
+// real API in Nov 2026: list wrappers, diagnostics {status, checks}, mailbox dates as display strings, null for unset
+// fields, 200 + the object for DELETE), with HTTP Basic logins,
+// Migadu's 403 "Request forbidden by administrative rules" when requests come too fast, and switches for the HTTP 500
+// on DELETE that one third-party client reports and for transient gateway errors.
 // Seeded with one tidy-ish active domain (with known problems an audit must find) and one inactive domain.
 import { randomBytes } from "node:crypto"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 
 type Row = Record<string, unknown>
 interface Mailbox { row: Row; identities: Map<string, Row>; forwardings: Map<string, Row> }
-interface Domain { row: Row; mailboxes: Map<string, Mailbox>; aliases: Map<string, Row>; rewrites: Map<string, Row>; dnsOk: boolean }
+/** dnsFailing: the diagnostics checks that fail (empty: DNS is ready). */
+interface Domain { row: Row; mailboxes: Map<string, Mailbox>; aliases: Map<string, Row>; rewrites: Map<string, Row>; dnsFailing: string[] }
 
 export interface FakeMigaduOptions {
   /** Status a successful DELETE answers with (200 + the object, as documented; 500 = the quirk one client reports). */
@@ -31,13 +34,19 @@ export interface FakeMigadu {
   readonly admin: string
   /** Issues an API key for a login (as if created in My Account → API Keys). */
   keyFor(email?: string): string
-  setDns(domain: string, ok: boolean): void
+  /** DNS ready (true), or not: false fails every record check, a list fails those checks. */
+  setDns(domain: string, ok: boolean | string[]): void
   stop(): Promise<void>
 }
 
 const DAY = 86_400_000
+/** The checks the real diagnostics answer has; record checks are the ones a domain without DNS fails. */
+const CHECKS = ["verify", "nameservers", "spf", "mx", "dkim"]
+const RECORD_CHECKS = ["verify", "spf", "mx", "dkim"]
 const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z")
 const date = (ms: number) => new Date(ms).toISOString().slice(0, 10)
+/** Mailbox dates as Migadu shows them: "HH:MM" for today, else "DD/MM/YY" (UTC assumed). */
+const shown = (ms: number) => { const value = new Date(ms).toISOString(); return value.slice(0, 10) === date(Date.now()) ? value.slice(11, 16) : `${value.slice(8, 10)}/${value.slice(5, 7)}/${value.slice(2, 4)}` }
 const list = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : typeof value === "string" ? value.split(",").map(item => item.trim()).filter(Boolean) : []
 const bool = (value: unknown, fallback: boolean) => value === undefined ? fallback : value === true || value === "true"
 const hidePasswords = (value: unknown): unknown => {
@@ -51,7 +60,7 @@ function domainRow(name: string, active: boolean, extra: Row = {}): Row {
     name, state: active ? "active" : "inactive", description: "", tags: [], activated_at: active ? iso(Date.now() - 400 * DAY) : null, deactivated_at: null,
     recipient_denylist: [], sender_allowlist: [], sender_denylist: [], spam_aggressiveness: "default", greylisting_enabled: true,
     can_access: active, mx_proxy_enabled: false, can_receive: active, can_send: active, catchall_destinations: [], subject_rewriting_enabled: false,
-    junk_subject_keyword_spam: true, hosted_dns: false, mailbox_default_incoming_limit: 500, mailbox_default_outgoing_limit: 100, mailbox_default_storage_limit: 0,
+    junk_subject_keyword_spam: true, hosted_dns: false, mailbox_default_incoming_limit: 0, mailbox_default_outgoing_limit: 0, mailbox_default_storage_limit: 0,
     mailbox_default_sending_enabled: true, mailbox_default_receiving_enabled: true, mailbox_default_imap_enabled: true, mailbox_default_pop3_enabled: true,
     mailbox_default_managesieve_enabled: true, ...extra,
   }
@@ -60,9 +69,9 @@ function domainRow(name: string, active: boolean, extra: Row = {}): Row {
 function mailboxRow(domain: string, local: string, extra: Row = {}): Row {
   return {
     address: `${local}@${domain}`, delegations: [], domain_name: domain, local_part: local, expireable: false, expires_on: null, remove_upon_expiry: false,
-    may_access_imap: true, may_access_managesieve: false, may_access_pop3: true, may_receive: true, may_send: true, is_internal: false, wildcard_sender: false,
-    name: local, password_recovery_email: "", recipient_denylist: [], sender_allowlist: [], sender_denylist: [], spam_action: "folder", spam_aggressiveness: "default",
-    storage_usage: 0, is_active: true, activated_at: "10:42", changed_at: "10:42", daily_incoming_limit: 0, daily_outgoing_limit: 0, weekly_incoming_limit: 0,
+    may_access_imap: true, may_access_managesieve: true, may_access_pop3: true, may_receive: true, may_send: true, is_internal: false, wildcard_sender: false,
+    name: local, password_recovery_email: null, recipient_denylist: [], sender_allowlist: [], sender_denylist: [], spam_action: "folder", spam_aggressiveness: "default",
+    storage_usage: 0, is_active: true, activated_at: shown(Date.now()), changed_at: shown(Date.now()), daily_incoming_limit: 0, daily_outgoing_limit: 0, weekly_incoming_limit: 0,
     weekly_outgoing_limit: 0, monthly_incoming_limit: 0, monthly_outgoing_limit: 0, ...extra,
   }
 }
@@ -73,8 +82,8 @@ const aliasRow = (domain: string, local: string, destinations: string[], extra: 
 
 function seed(): Map<string, Domain> {
   const now = Date.now()
-  const example: Domain = { row: domainRow("example.com", true, { description: "Main domain", tags: ["work"] }), mailboxes: new Map(), aliases: new Map(), rewrites: new Map(), dnsOk: true }
-  const alice: Mailbox = { row: mailboxRow("example.com", "alice", { name: "Alice Example", password_recovery_email: "alice@personal.example", storage_usage: 1.25 }), identities: new Map(), forwardings: new Map() }
+  const example: Domain = { row: domainRow("example.com", true, { description: "Main domain", tags: ["work"] }), mailboxes: new Map(), aliases: new Map(), rewrites: new Map(), dnsFailing: [] }
+  const alice: Mailbox = { row: mailboxRow("example.com", "alice", { name: "Alice Example", password_recovery_email: "alice@personal.example", storage_usage: 1.25, activated_at: shown(now - 400 * DAY) }), identities: new Map(), forwardings: new Map() }
   alice.identities.set("sales", identityRow("example.com", "sales", { name: "Sales" }))
   alice.identities.set("billing", identityRow("example.com", "billing", { name: "Billing", password_use: "mailbox" }))
   alice.forwardings.set("alice.backup@gmail.com", forwardingRow("alice.backup@gmail.com", { confirmation_sent_at: iso(now - 31 * DAY), confirmed_at: iso(now - 30 * DAY) }))
@@ -88,7 +97,7 @@ function seed(): Map<string, Domain> {
   example.aliases.set("old", aliasRow("example.com", "old", ["ghost@example.com"]))
   example.aliases.set("promo-2026", aliasRow("example.com", "promo-2026", ["alice@example.com"], { expireable: true, expires_on: date(now - 5 * DAY) }))
   example.rewrites.set("shops", { name: "shops", order_num: 1, local_part_rule: "shop-*", destinations: ["alice@example.com"] })
-  const fresh: Domain = { row: domainRow("newdomain.org", false), mailboxes: new Map(), aliases: new Map(), rewrites: new Map(), dnsOk: false }
+  const fresh: Domain = { row: domainRow("newdomain.org", false), mailboxes: new Map(), aliases: new Map(), rewrites: new Map(), dnsFailing: [...RECORD_CHECKS] }
   return new Map([["example.com", example], ["newdomain.org", fresh]])
 }
 
@@ -130,7 +139,8 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
     entry.user = user
     if (!url.pathname.startsWith("/v1/")) return send(404, { error: "not found" })
     const parts = url.pathname.slice(4).split("/").filter(Boolean).map(part => decodeURIComponent(part))
-    const notFound = () => send(404, { error: "not found" })
+    /** Migadu's 404 texts: "no such domain", "no such mailbox: bob", "no such alias: x", "no such mailbox identity: x". */
+    const notFound = (what?: string, key?: string) => send(404, { error: what ? `no such ${what}${key ? `: ${key}` : ""}` : "not found" })
     const bad = (error: string) => send(400, { error })
     const removed = (object: unknown) => settings.deleteStatus === 200 ? send(200, object) : send(settings.deleteStatus, { error: "internal server error" })
 
@@ -142,11 +152,11 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
       if (!/^[a-z0-9.-]+\.[a-z0-9-]+$/.test(name)) return bad("name is invalid")
       if (domains.has(name)) return bad("name has already been taken")
       const row = domainRow(name, false, { hosted_dns: bool(body.hosted_dns, false), ...(typeof body.description === "string" && { description: body.description }), ...(Array.isArray(body.tags) && { tags: body.tags }) })
-      domains.set(name, { row, mailboxes: new Map(), aliases: new Map(), rewrites: new Map(), dnsOk: false })
+      domains.set(name, { row, mailboxes: new Map(), aliases: new Map(), rewrites: new Map(), dnsFailing: [...RECORD_CHECKS] })
       return send(200, row)
     }
     const domain = domains.get(parts[1]!)
-    if (!domain) return notFound()
+    if (!domain) return notFound("domain")
     const name = String(domain.row.name)
     const sameDomain = (addresses: string[]) => addresses.every(item => item.toLowerCase().endsWith(`@${name}`))
     const taken = (local: string) => domain.mailboxes.has(local) || domain.aliases.has(local) || [...domain.mailboxes.values()].some(mailbox => mailbox.identities.has(local))
@@ -165,9 +175,10 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
         mx_records: [{ name: "@", priority: 10, type: "mx", value: "aspmx1.migadu.com" }, { name: "@", priority: 20, type: "mx", value: "aspmx2.migadu.com" }],
         spf: { name: "@", type: "txt", value: "v=spf1 include:spf.migadu.com -all" },
       })
-      if (parts[2] === "diagnostics") return send(200, { domain_name: name, checks: ["mx", "spf", "dkim", "dmarc", "verification"].map(check => ({ name: check, status: domain.dnsOk ? "ok" : "missing" })) })
+      // Only passing checks were seen on the real API ("ok"); the value of a failing one is an assumption.
+      if (parts[2] === "diagnostics") return send(200, { status: domain.dnsFailing.length ? "failed" : "ok", checks: Object.fromEntries(CHECKS.map(check => [check, domain.dnsFailing.includes(check) ? "missing" : "ok"])) })
       if (parts[2] === "activate") {
-        if (!domain.dnsOk) return send(422, { error: "dns_check_failed", message: "DNS checks failed, please check your DNS and try activating domain." })
+        if (domain.dnsFailing.length) return send(422, { error: "dns_check_failed", message: "DNS checks failed, please check your DNS and try activating domain." })
         Object.assign(domain.row, { state: "active", activated_at: iso(Date.now()), can_send: true, can_receive: true, can_access: true })
         return send(200, domain.row)
       }
@@ -195,7 +206,7 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
         return send(200, view(mailbox))
       }
       const mailbox = domain.mailboxes.get(parts[3]!.toLowerCase())
-      if (!mailbox) return notFound()
+      if (!mailbox) return notFound("mailbox", parts[3])
       const address = String(mailbox.row.address)
       if (parts.length === 4) {
         if (method === "GET") return send(200, view(mailbox))
@@ -203,6 +214,7 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
           const { password, ...fields } = body
           if (typeof password === "string") passwords.set(address, password)
           for (const [key, value] of Object.entries(fields)) if (!["local_part", "domain_name", "address", "identities", "forwardings", "storage_usage", "is_active", "activated_at", "changed_at", "expireable"].includes(key)) mailbox.row[key] = value
+          mailbox.row.changed_at = shown(Date.now())
           return send(200, view(mailbox))
         }
         if (method === "DELETE") { domain.mailboxes.delete(parts[3]!.toLowerCase()); return removed(view(mailbox)) }
@@ -225,7 +237,7 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
           return send(200, row)
         }
         const identity = mailbox.identities.get(parts[5]!.toLowerCase())
-        if (!identity || parts.length !== 6) return notFound()
+        if (!identity || parts.length !== 6) return notFound("mailbox identity", parts[5])
         if (method === "GET") return send(200, identity)
         if (method === "PUT") { const { password, ...fields } = body; if (typeof password === "string") passwords.set(String(identity.address), password); Object.assign(identity, fields); return send(200, identity) }
         if (method === "DELETE") { mailbox.identities.delete(parts[5]!.toLowerCase()); return removed(identity) }
@@ -266,12 +278,13 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
         if (!local || !destinations.length) return bad("local_part and destinations can't be blank")
         if (!sameDomain(destinations)) return bad("destinations must be on the same domain")
         if (taken(local)) return bad("local_part has already been taken")
-        const row = aliasRow(name, local, destinations, { ...(body.is_internal !== undefined && { is_internal: bool(body.is_internal, false) }), ...(typeof body.expires_on === "string" && { expires_on: body.expires_on, expireable: true }), ...(body.remove_upon_expiry !== undefined && { remove_upon_expiry: bool(body.remove_upon_expiry, false) }) })
+        // Seen on the real API: an alias created without is_internal answers "is_internal": null.
+        const row = aliasRow(name, local, destinations, { is_internal: body.is_internal === undefined ? null : bool(body.is_internal, false), ...(typeof body.expires_on === "string" && { expires_on: body.expires_on, expireable: true }), ...(body.remove_upon_expiry !== undefined && { remove_upon_expiry: bool(body.remove_upon_expiry, false) }) })
         domain.aliases.set(local, row)
         return send(200, row)
       }
       const alias = domain.aliases.get(parts[3]!.toLowerCase())
-      if (!alias || parts.length !== 4) return notFound()
+      if (!alias || parts.length !== 4) return notFound("alias", parts[3])
       if (method === "GET") return send(200, alias)
       if (method === "PUT") {
         if (body.destinations !== undefined) {
@@ -316,7 +329,7 @@ export async function startFakeMigadu(options: Partial<FakeMigaduOptions> = {}):
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`
   return {
     base, domains, log, passwords, options: settings, admin, keyFor,
-    setDns: (name, ok) => { const domain = domains.get(name); if (domain) domain.dnsOk = ok },
+    setDns: (name, ok) => { const domain = domains.get(name); if (domain) domain.dnsFailing = ok === true ? [] : ok === false ? [...RECORD_CHECKS] : [...ok] },
     async stop() { server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)) },
   }
 }

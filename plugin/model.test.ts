@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { ACTIONS, auditDomain, findAction, route, ruleMatches, searchActions } from "./actions.js"
+import { ACTIONS, auditDomain, findAction, readDiagnostics, route, ruleMatches, searchActions } from "./actions.js"
 import { address, addressList, classifyRest, defaultEffect, domainName, external, localPart, normalizeAccount, passwordFields, segment, withoutSecrets } from "./model.js"
 import { inventory } from "./tools.js"
 
@@ -99,19 +99,74 @@ test("routing: exact addresses, then the sub-address, then rewrites by order, th
   assert.match(String(first("bob@example.com").delivers), /may not receive/)
 })
 
-test("audit: missing role addresses, dangling aliases, disabled targets, stale forwardings, inactive domains", () => {
-  const findings = auditDomain(data(), { checks: [{ name: "mx", status: "ok" }] })
-  const text = findings.map(item => `${item.severity} ${item.item}: ${item.finding}`)
-  assert.ok(text.includes("problem abuse@example.com: abuse@ does not exist (RFC 2142 expects it; mail providers report problems there)"), text.join("\n"))
-  assert.ok(!text.some(line => line.startsWith("problem postmaster@")), "postmaster exists as an alias")
+test("routing follows aliases, rewrites, identities and the catch-all to the mailboxes mail ends in", () => {
+  const routed = (target: string, change: (d: ReturnType<typeof data>) => void = () => {}) => { const d = data(); change(d); return route(d, target) }
+  // An alias of an alias of an identity ends in the identity's mailbox; confirmed forwardings are copies.
+  const chain = routed("team@example.com", d => d.aliases.push({ address: "team@example.com", local_part: "team", destinations: ["postmaster@example.com", "sales@example.com"] }))
+  assert.deepEqual(chain.endsIn, ["alice@example.com"])
+  assert.deepEqual(chain.copiesTo, ["a@gmail.com"], "alice's confirmed forwarding")
+  assert.equal(chain.lost, undefined)
+  // Mailboxes that may not receive and addresses that do not exist are reported, not counted.
+  const info = routed("info@example.com")
+  assert.deepEqual([info.endsIn, info.lost], [["alice@example.com"], ["bob@example.com may not receive mail"]])
+  assert.deepEqual(routed("old@example.com").lost, ["ghost@example.com does not exist"])
+  assert.deepEqual(routed("shop-x@example.com").endsIn, ["alice@example.com"], "a rewrite")
+  // Circles end; other domains are listed, not followed.
+  const circle = routed("a@example.com", d => d.aliases.push({ address: "a@example.com", local_part: "a", destinations: ["b@example.com"] }, { address: "b@example.com", local_part: "b", destinations: ["a@example.com", "x@other.example"] }))
+  assert.deepEqual([circle.endsIn, circle.lost, circle.otherDomains], [[], ["a@example.com → b@example.com → a@example.com goes in a circle"], ["x@other.example"]])
+  // The catch-all is followed too; a dangling destination is not passed on to it (not documented).
+  const caught = routed("nobody@example.com", d => { d.domain.catchall_destinations = ["postmaster@example.com"] })
+  assert.deepEqual([(caught.routes as Record<string, unknown>[])[0]!.kind, caught.endsIn], ["catch-all", ["alice@example.com"]])
+  assert.deepEqual(routed("old@example.com", d => { d.domain.catchall_destinations = ["alice@example.com"] }).lost, ["ghost@example.com does not exist (whether the catch-all takes it is not documented)"])
+})
+
+test("diagnostics: Migadu's {status, checks} answer, a list of checks, anything else unknown", () => {
+  assert.deepEqual(readDiagnostics({ status: "ok", checks: { verify: "ok", nameservers: "ok", spf: "ok", mx: "ok", dkim: "ok" } }), { status: "ok", checks: { verify: "ok", nameservers: "ok", spf: "ok", mx: "ok", dkim: "ok" }, failing: [] })
+  assert.deepEqual(readDiagnostics({ status: "failed", checks: { verify: "ok", mx: "missing", spf: { status: "invalid" }, dkim: false } })!.failing, ["mx", "spf", "dkim"])
+  assert.deepEqual(readDiagnostics({ checks: [{ name: "mx", status: "ok" }, { name: "dkim", status: "missing" }] })!.failing, ["dkim"])
+  for (const other of [null, "ok", [], { domain_name: "example.com" }]) assert.equal(readDiagnostics(other), undefined, JSON.stringify(other))
+})
+
+test("audit: missing role addresses, dangling aliases, disabled targets, stale forwardings", () => {
+  const passing = { status: "ok", checks: { verify: "ok", nameservers: "ok", spf: "ok", mx: "ok", dkim: "ok" } }
+  const lines = (findings: Record<string, unknown>[]) => findings.map(item => `${item.severity} ${item.item}: ${item.finding}`)
+  const text = lines(auditDomain(data(), passing))
+  assert.ok(text.includes("warning abuse@example.com: abuse@ does not exist (RFC 2142 expects it for complaints, and Migadu's API page says it must exist)"), text.join("\n"))
+  assert.ok(!text.some(line => line.includes("postmaster@")), "postmaster exists as an alias")
   assert.ok(text.includes("problem old@example.com: delivers to ghost@example.com, which does not exist"))
   assert.ok(text.includes("warning info@example.com: delivers to bob@example.com, a mailbox that may not receive mail"))
   assert.ok(text.some(line => /^warning bob@example\.com: forwarding to bob@old\.example is not confirmed yet/.test(line)))
   assert.ok(text.includes("info bob@example.com: mailbox can neither send nor receive (disabled?)"))
-  assert.ok(!text.some(line => /DNS diagnostics/.test(line)), "ok diagnostics raise nothing")
-  const inactive = auditDomain({ domain: { name: "new.org", state: "inactive", can_receive: false }, mailboxes: [], aliases: [], rewrites: [] }, { checks: [{ name: "mx", status: "missing" }] })
-  assert.deepEqual(inactive.filter(item => item.severity === "problem").map(item => item.item), ["new.org", "new.org", "postmaster@new.org", "abuse@new.org"])
-  assert.ok(inactive.some(item => item.severity === "warning" && /may report a problem/.test(String(item.finding))))
+  assert.ok(!text.some(line => /DNS/.test(line)), "passing diagnostics raise nothing")
+  // Without postmaster@ the domain breaks RFC 5321; through the catch-all only, a role address is just a note.
+  const bare = { ...data(), aliases: [] }
+  assert.ok(lines(auditDomain(bare, passing)).includes("problem postmaster@example.com: postmaster@ does not exist (RFC 5321 §4.5.1 requires it on every domain that receives mail)"))
+  const caught = lines(auditDomain({ ...bare, domain: { ...bare.domain, catchall_destinations: ["alice@example.com"] } }, passing))
+  assert.ok(caught.includes("info postmaster@example.com: postmaster@ is received only through the catch-all"), caught.join("\n"))
+  assert.ok(caught.includes("info example.com: catch-all delivers every unknown address to alice@example.com (it also collects spam sent to guessed addresses)"))
+  const pointed = lines(auditDomain({ ...data(), domain: { ...data().domain, catchall_destinations: ["postmaster@example.com"] } }, passing))
+  assert.ok(pointed.some(line => line.startsWith("info example.com: catch-all delivers every unknown address to postmaster@example.com, ending in alice@example.com")), pointed.join("\n"))
+  assert.ok(pointed.includes("warning old@example.com: delivers to ghost@example.com, which does not exist (only the catch-all might take it)"))
+})
+
+test("audit: an inactive domain is one finding with the next step; failing checks on an active domain are named", () => {
+  const empty = (state: string, extra: Record<string, unknown> = {}) => ({ domain: { name: "new.org", state, can_send: state === "active", can_receive: state === "active", ...extra }, mailboxes: [], aliases: [], rewrites: [] })
+  const domainFindings = (findings: Record<string, unknown>[]) => findings.filter(item => item.item === "new.org").map(item => [item.severity, item.finding, item.fix])
+  const ready = { status: "ok", checks: { verify: "ok", nameservers: "ok", spf: "ok", mx: "ok", dkim: "ok" } }
+  assert.deepEqual(domainFindings(auditDomain(empty("inactive"), ready)), [["problem", "domain state is inactive; Migadu's DNS checks pass, so it can be activated", "activate-domain domain=new.org (asks the user)"]])
+  const notReady = { status: "failed", checks: { verify: "missing", nameservers: "ok", spf: "missing", mx: "missing", dkim: "missing" } }
+  assert.deepEqual(domainFindings(auditDomain(empty("inactive"), notReady)).map(item => item.slice(0, 2)), [["problem", "domain state is inactive; failing DNS checks: verify (missing), spf (missing), mx (missing), dkim (missing)"]])
+  assert.deepEqual(domainFindings(auditDomain(empty("inactive"))).map(item => item[1]), ["domain state is inactive"], "without diagnostics")
+  const findings = auditDomain(empty("inactive"), notReady)
+  assert.deepEqual(findings.filter(item => item.severity === "problem").map(item => item.item), ["new.org", "postmaster@new.org"])
+  assert.deepEqual(findings.filter(item => item.severity === "warning").map(item => item.item), ["abuse@new.org"])
+  // Active: mail-flow checks are problems, the others warnings; a request error is a note.
+  const active = domainFindings(auditDomain(empty("active"), { status: "failed", checks: { verify: "missing", nameservers: "wrong", spf: "ok", mx: "ok", dkim: "missing" } }))
+  assert.deepEqual(active.map(item => item.slice(0, 2)), [["problem", "Migadu's DNS checks fail: dkim (missing)"], ["warning", "Migadu's DNS checks fail: verify (missing), nameservers (wrong)"]])
+  assert.deepEqual(domainFindings(auditDomain(empty("active"), undefined, "Migadu GET /domains/new.org/diagnostics → 500: oops")).map(item => item.slice(0, 2)), [["info", "Migadu's DNS diagnostics could not be read: Migadu GET /domains/new.org/diagnostics → 500: oops"]])
+  assert.deepEqual(domainFindings(auditDomain(empty("active", { can_receive: false }), ready)).map(item => item[1]), ["the domain cannot receive mail"])
+  // An answer of an unknown shape still gets a look.
+  assert.ok(domainFindings(auditDomain(empty("active"), { result: "error", detail: "mx" })).some(item => /may report a problem/.test(String(item[1]))))
 })
 
 test("inventory: accounts, keys and domains at a glance", () => {

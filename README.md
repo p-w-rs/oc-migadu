@@ -49,12 +49,14 @@ document is marked as unconfirmed.
 
 ### Keeping things tidy
 
-- `audit` checks every domain: inactive domains, DNS problems Migadu reports, missing `postmaster@`/`abuse@`, aliases
-  and rewrites that deliver to addresses that do not exist or to mailboxes that may not receive, expired or expiring
-  addresses, forwardings that were never confirmed or are blocked, disabled mailboxes, `wildcard_sender`, a
-  catch-all. Problems first, then warnings, then notes.
+- `audit` checks every domain: an inactive domain (and whether its DNS already passes, so it can just be activated),
+  failing DNS checks, a missing `postmaster@` (required by RFC 5321) or `abuse@` (expected by RFC 2142), aliases and
+  rewrites that deliver to addresses that do not exist or to mailboxes that may not receive, the catch-all and where
+  it ends, expired or expiring addresses, forwardings that were never confirmed or are blocked, disabled mailboxes,
+  `wildcard_sender`. Problems first, then warnings, then notes.
 - `find-address` shows what receives an address (mailbox, identity, alias, `+tag` sub-address, rewrite, catch-all, or
-  nothing) and which aliases or rewrites deliver to it, before anything is created or removed.
+  nothing), the mailboxes the mail ends up in after following aliases and rewrites, copies to other providers, and
+  which aliases or rewrites deliver to it, before anything is created or removed.
 - `overview` lists everything on one page; `snapshot` returns the complete configuration (never passwords) to keep
   for later comparison.
 
@@ -104,14 +106,18 @@ oc-migadu needs no command-line tools from your computer: it talks to Migadu's A
 
 Migadu's API (which Migadu calls an early beta) has no way to delete domains (on purpose), manage users, admin roles
 or API keys, set up domain aliases or transfers, change billing, edit Migadu-hosted DNS, or touch filters, messages,
-calendars or backups. Agents send you to the Migadu admin for those. A few behaviours are not documented by Migadu
-(for example what a successful delete returns; one third-party client reports HTTP 500); the plugin checks with a
-second request instead of guessing, and the skill lists what is unconfirmed.
+calendars or backups. Agents send you to the Migadu admin for those.
+
+Migadu documents its API thinly. What the plugin relies on was checked against the real API in November 2026: the
+shape of every list, the DNS check results, activating a domain, an update changing only the fields sent, and a
+delete answering with the deleted object. Where a third-party client reports something different (HTTP 500 for some
+deletes), the plugin checks with a second request instead of guessing. The skill marks what was seen, and lists
+what is still unconfirmed.
 
 ## Development
 
 ```sh
-pixi run --locked test            # fake Migadu API (logins, every resource, the 403 limit, the DELETE quirk)
+pixi run --locked test            # fake Migadu API, real answers (logins, every resource, the 403 limit, a DELETE 500)
 pixi run --locked smoke-host      # real OpenCode CLI (pinned in the script), scripted model, fake Migadu
 pixi run --locked desktop-dev start   # isolated OpenCode Desktop with a fake Migadu; the key is in .local/desktop
 ```

@@ -53,7 +53,7 @@ test("the client: Basic login, hints on errors, careful retries, deletes checked
     assert.equal(fake.log.at(-1)!.user, "admin@example.com")
     const wrong = new MigaduApi(fake.base, fake.admin, async () => "not-the-key", budget)
     await assert.rejects(wrong.request("GET", "/domains"), (error: unknown) => error instanceof MigaduApiError && error.status === 401 && /the token is invalid or expired.*Migadu rejected the login/.test(error.message))
-    await assert.rejects(api.request("GET", "/domains/nope.example"), /→ 404: not found\. Not found: check the domain/)
+    await assert.rejects(api.request("GET", "/domains/nope.example"), /→ 404: no such domain\. Not found: check the domain/)
     // Gateway errors: a GET is tried again; a POST is not (it may have happened).
     fake.options.failures.push({ status: 503 })
     assert.equal((await api.request<{ name: string }>("GET", "/domains/example.com")).name, "example.com")

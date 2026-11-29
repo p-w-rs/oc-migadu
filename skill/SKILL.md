@@ -6,7 +6,8 @@ description: Manage Migadu email hosting through the oc-migadu tools — domains
 # Working with Migadu
 
 Facts below come from Migadu's own pages (API page updated 2024-12-09, pricing as of Nov 2026, guides mostly from
-2020) unless marked *third-party* or *unconfirmed*. Migadu calls its API "early beta".
+2020) unless marked *seen* (observed on the real API of one organization in Nov 2026), *third-party* or
+*unconfirmed*. Migadu calls its API "early beta".
 
 ## Tools
 
@@ -37,14 +38,18 @@ Facts below come from Migadu's own pages (API page updated 2024-12-09, pricing a
    a 403. Costs: `overview` and `snapshot` 1 + 3 per domain, `audit` 1 + 4 per domain, `find-address` 4, most other
    actions 1 (deletes up to 2, and a mailbox delete looks it up first). For bulk work, list once, plan, then change.
    Expect about 2.4 s per request once the budget is used up, and tell the user how long a big job will take.
-3. **Look before changing addresses.** Run `find-address` first: it shows what receives the address now (mailbox,
-   identity, alias, sub-address, rewrite, catch-all or nothing) and which aliases, rewrites or catch-all deliver to it.
+3. **Look before changing addresses.** Run `find-address` first. `routes` is what receives the address now
+   (mailbox, identity, alias, sub-address, rewrite, catch-all or nothing); `endsIn` is the mailboxes the mail ends up
+   in after following aliases, rewrites, identities and the catch-all on that domain; `lost` names dead ends (an
+   address that does not exist, a mailbox that may not receive, a circle); `copiesTo` lists confirmed forwardings to
+   other providers; `receivesMailFrom` is what delivers to the address.
 4. **Prefer reversible changes.** Deleting a mailbox deletes its mail; the API cannot undo it. To retire a mailbox,
    turn off `may_receive`/`may_send`, point its address elsewhere with an alias, or set `expires_on`. Delete only when
    the user has confirmed the mail is not needed.
-5. **Read back after writes.** PUT bodies should hold only the fields to change; read the object back to check.
-   Migadu noted in 2020 that changes take about 3 minutes to apply (whether that applies to the API is unconfirmed);
-   wait before testing a login or delivery.
+5. **Read back after writes.** PUT changes only the fields it is sent (*seen* for aliases: the destinations stayed
+   when only `is_internal` was sent); still send only the fields to change, and read the object back. Migadu noted in
+   2020 that changes take about 3 minutes to apply (whether that applies to the API is unconfirmed); wait before
+   testing a login or delivery.
 6. **Not in the API**: deleting domains (on purpose), users and admin roles, API keys, domain aliases, domain
    transfers, billing and plans, hosted-DNS zones, Sieve filters, messages, calendars, backups. Send the user to the
    Migadu admin (https://admin.migadu.com), webmail, or IMAP/ManageSieve/CalDAV for those.
@@ -67,18 +72,29 @@ Facts below come from Migadu's own pages (API page updated 2024-12-09, pricing a
 
 Routing as the plugin's `find-address` models it: exact addresses (mailboxes, identities, aliases), then the part
 before `+` as a sub-address, then rewrites by `order_num`, then the catch-all, else Migadu rejects the mail. Migadu
-lists "aliases, rewrites, mailboxes/identities, catchalls" without stating the exact order (*unconfirmed*). To keep
-plus-addressed mail in the Inbox instead of a tag folder, Migadu suggests a rewrite `name+*` → `name@domain`.
+lists "aliases, rewrites, mailboxes/identities, catchalls" without stating the exact order (*unconfirmed*), nor
+whether an alias or rewrite destination that does not exist falls through to the catch-all (the plugin reports it
+as lost). To keep plus-addressed mail in the Inbox instead of a tag folder, Migadu suggests a rewrite `name+*` →
+`name@domain`.
 
 ## Keeping an organization tidy
 
-- **Check-up**: `audit` lists problems first (inactive domains, failing DNS, missing postmaster@/abuse@, aliases or
-  rewrites delivering to addresses that do not exist), then warnings (deliveries to mailboxes that may not receive,
-  unconfirmed or blocked forwardings, expired addresses, `wildcard_sender`), then notes (catch-all, disabled
-  mailboxes, missing recovery emails, addresses expiring soon). Fix with the actions it names; ask before deletes.
-- **Role addresses**: RFC 5321 requires `postmaster` on every domain that receives mail; RFC 2142 adds `abuse` (and
-  `hostmaster`/`webmaster` if you run DNS/web for the domain). Migadu creates admin, postmaster and abuse when a
-  domain is added with `create_default_addresses` (what they deliver to is *unconfirmed*: list aliases afterwards).
+- **Check-up**: `audit` lists problems first (an inactive domain, as one finding that says whether its DNS already
+  passes so it can be activated; failing `mx`, `spf` or `dkim` checks on an active domain; a missing postmaster@;
+  aliases or rewrites delivering to addresses that do not exist; blocked forwardings), then warnings (a missing
+  abuse@, other failing DNS checks, deliveries to mailboxes that may not receive, forwardings unconfirmed for over a
+  week, expired addresses, `wildcard_sender`), then notes (the catch-all and the mailboxes it ends in, role addresses
+  reached only through the catch-all, disabled mailboxes, missing recovery emails, addresses expiring soon,
+  diagnostics that could not be read). Fix with the actions it names; ask before deletes.
+- **Catch-alls are deliberate**: a domain has none until someone sets `catchall_destinations` (Migadu admin or
+  `update-domain`). Where one exists, the user chose it: mention what it collects, but never remove or change it
+  unless asked.
+- **Role addresses**: RFC 5321 §4.5.1 requires `postmaster` at every domain a mail server serves; RFC 2142 encourages
+  `abuse` (and `hostmaster`/`webmaster` if you run DNS or web for the domain). Migadu's API page says admin,
+  postmaster and abuse must exist and offers `create_default_addresses`, but what it creates varies: *seen*, domains
+  added in 2025–26 had a mailbox `admin@` named "Postmaster" and an alias `postmaster@ → admin@`, and no `abuse@`.
+  After adding a domain, run `audit` and add what is missing (e.g. `create-alias local_part=abuse
+  destinations=admin@<domain>`).
 - **Labels**: tag domains and give them a description (`update-domain fields={tags, description}`); give every
   mailbox a clear `name` and a `password_recovery_email`.
 - **Onboarding a person**: `create-mailbox` (name, local part, their current address as `password_recovery_email`),
@@ -98,8 +114,12 @@ plus-addressed mail in the Inbox instead of a tag folder, Migadu suggests a rewr
    DKIM CNAMEs `key1`, `key2`, `key3._domainkey` → `keyN.<domain>._domainkey.migadu.com.`; DMARC on `_dmarc` (Migadu
    recommends `p=reject` once mail flows, relaxing if problems arise); the verification TXT `hosted-email-verify=…`.
    Optional: CNAME `autoconfig` → `autoconfig.migadu.com` for Thunderbird.
-3. `domain-diagnostics` until it passes (its format is not documented: read it), then `activate-domain`. Migadu
-   answers 422 `dns_check_failed` when DNS is not ready; DNS changes can take a while to be visible.
+3. `domain-diagnostics` until it passes, then `activate-domain`. The answer is not documented; *seen*:
+   `{"status":"ok","checks":{"verify":"ok","nameservers":"ok","spf":"ok","mx":"ok","dkim":"ok"}}` (no DMARC check;
+   what a failing check says has not been seen yet, so read it). Migadu answers 422 `dns_check_failed` when DNS is
+   not ready; DNS changes can take a while to be visible. A domain that is still inactive although its checks pass
+   can simply be activated (`audit` says so).
+4. `audit` the domain: postmaster@ and abuse@ (see Role addresses), and DNS.
 - Common failures (Migadu support page): DKIM CNAMEs proxied by Cloudflare (must be DNS-only), the DNS editor
   appending the domain twice, missing MX records (also blocks sending), records lost in a nameserver switch,
   half-configured DNSSEC, an expired domain, the domain added with `www.`.
@@ -127,8 +147,11 @@ plus-addressed mail in the Inbox instead of a tag folder, Migadu suggests a rewr
 - Over the daily limit: warnings, then 25% tolerance; after that incoming mail is deferred (senders retry) and outgoing
   mail is rejected. Storage never makes mail bounce. A 2026 customer report says mail stopped at about 10% over.
 - Per-mailbox limits (`daily|weekly|monthly_incoming|outgoing_limit`) and domain defaults for new mailboxes
-  (`mailbox_default_*`) prevent one mailbox from using up the account's quota; not available on Micro. Whether 0
-  means "no limit" is *unconfirmed*. Usage: `domain-usage` (storage in GB), `mailbox-usage` (storage in MB).
+  (`mailbox_default_*`) prevent one mailbox from using up the account's quota; not available on Micro. *Seen*: all of
+  them 0 on mailboxes that keep receiving mail, so 0 does not block mail; that it means "no limit" is not documented.
+- Usage: `domain-usage` (storage in GB), `mailbox-usage` (storage in MB); a mailbox's `storage_usage` is in GB.
+  *Seen* the same day on a one-mailbox domain: `storage_usage` 0.11 and `mailbox-usage` 128.46 MB roughly agree, but
+  `domain-usage` said 0 GB: treat these numbers as approximate.
 - Human correspondence only: no bulk mail, newsletters or transactional mail (occasional contact-form mail is fine).
 
 ## Spam settings
@@ -153,20 +176,28 @@ admin `https://admin.migadu.com`, status `https://status.migadu.com`. Apple Mail
 - HTTP Basic: the Migadu login's email and an API key (My Account → API Keys). A key reaches what its user may:
   admins see all domains, domain admins only theirs.
 - Domains change with PATCH; everything else with PUT. Domains have no DELETE.
-- List answers wrap the array: `domains`, `mailboxes`, `identities`, `rewrites`, and `address_aliases` for aliases
-  (*third-party*, several clients agree); no pagination is documented.
+- List answers wrap the array (*seen*): `domains`, `mailboxes`, `identities`, `forwardings`, `rewrites`, and
+  `address_aliases` for aliases; no pagination is documented.
 - International domain names come back in punycode; the plugin converts what you pass.
 - Forwardings are addressed by the full target address; aliases and mailboxes by the local part; rewrites by name.
 - Errors: 400 validation; 401 bad login or key ("the token is invalid or expired"); 403 either Migadu's request limit
-  ("administrative rules": the plugin pauses) or a role restriction; 404 not found; 422 activation failed.
-- A successful DELETE is documented as 200 with the object; one third-party client reports HTTP 500 instead. The
-  plugin checks with a GET after a server error and reports "deleted" only when the object is gone.
+  ("administrative rules": the plugin pauses) or a role restriction; 404 with texts like `no such domain`,
+  `no such mailbox: bob`, `no such alias: info`, `no such mailbox identity: sales` (*seen*); 422 activation failed.
+- A successful DELETE answers 200 with the deleted object, as documented (*seen* for an alias). One third-party
+  client reports HTTP 500 for some deletes; the plugin checks with a GET after a server error and reports "deleted"
+  only when the object is gone.
+- Values (*seen*): unset fields are `null` (`password_recovery_email`; `is_internal` on an alias created without
+  it). Domain `activated_at` is ISO 8601 in UTC; mailbox `activated_at`/`changed_at` are display strings, `HH:MM` for
+  today and `DD/MM/YY` before (time zone not stated): do not compute with them.
+- Mailbox answers have no `autorespond_*`, `footer_*` or `last_login_at` fields (*seen*), although third-party
+  clients send them; a change to them cannot be read back.
 
 ## Unconfirmed: check before relying on it
 
 Domain `state` values other than `inactive`/`active`; what `mx_proxy_enabled`, `subject_rewriting_enabled`,
-`junk_subject_keyword_spam` and `delegations` do; whether PUT keeps omitted fields; what happens at expiry without
+`junk_subject_keyword_spam` and `delegations` do; whether PUT keeps omitted fields on objects other than aliases;
+what a failing diagnostics check looks like; which addresses `create_default_addresses` creates; whether alias or
+rewrite destinations that do not exist fall through to the catch-all; what happens at expiry without
 `remove_upon_expiry`; whether `forwarding_to` at mailbox creation still needs confirmation; whether identities
-receive into the parent mailbox; rewrite pattern syntax beyond `*`; the undocumented `autorespond_*` and `footer_*`
-mailbox fields (the plugin passes them through; they may be ignored); the request limit's scope and block length;
-admin two-factor sign-in and API key scopes.
+receive into the parent mailbox; rewrite pattern syntax beyond `*`; whether Migadu acts on the `autorespond_*` and
+`footer_*` fields; the request limit's scope and block length; admin two-factor sign-in and API key scopes.

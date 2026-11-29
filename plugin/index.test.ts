@@ -110,17 +110,29 @@ test("set up an account; the inventory shows domains; reads run without prompts;
   assert.deepEqual(overview.domains[0].mailboxes[0].identities, ["sales@example.com", "billing@example.com"])
   assert.ok(overview.domains[0].aliases.includes("info@example.com → alice@example.com, bob@example.com"))
   assert.deepEqual(overview.domains[0].rewrites, ["1. shop-*@example.com → alice@example.com (shops)"])
+  // Compact views show what stands out: usual values are left out, storage has its unit, dates are dates.
+  const [alice0, bob0] = overview.domains[0].mailboxes
+  assert.deepEqual([alice0.storage_usage, alice0.may_send, alice0.is_internal, bob0.may_send, bob0.may_receive], ["1.25 GB", undefined, undefined, false, false])
+  assert.match(overview.domains[0].activated_at, /^\d{4}-\d{2}-\d{2}$/)
+  assert.equal(overview.domains[0].can_send, undefined)
+  const forwardings = await h.run("list-forwardings", { domain: "example.com", mailbox: "bob" })
+  assert.match(forwardings.items[0].state, /^waiting for confirmation \(asked \d{4}-\d{2}-\d{2}\)$/)
   const found = await h.run("find-address", { address: "Shop-Amazon@Example.com" })
   assert.deepEqual([found.routes[0].kind, found.routes[0].name], ["rewrite", "shops"])
+  assert.deepEqual([found.endsIn, found.copiesTo], [["alice@example.com"], ["alice.backup@gmail.com"]], "follows the rewrite to the mailbox and its confirmed forwarding")
+  const info = await h.run("find-address", { address: "info@example.com" })
+  assert.deepEqual([info.endsIn, info.lost], [["alice@example.com"], ["bob@example.com may not receive mail"]])
   const alice = await h.run("find-address", { address: "alice@example.com" })
   assert.deepEqual(alice.receivesMailFrom, ["alias postmaster@example.com", "alias info@example.com", "alias promo-2026@example.com", "rewrite shops"])
   assert.match((await h.run("find-address", { address: "x@unknown.example" })).note, /not a domain of this Migadu organization/)
   const audit = await h.run("audit")
   assert.equal(audit.domains, 2)
   const findings = audit.findings.map((item: { severity: string; item: string; finding: string }) => `${item.severity} ${item.item}: ${item.finding}`)
-  for (const expected of [/^problem newdomain\.org: domain state is inactive/, /^problem abuse@example\.com: abuse@ does not exist/, /^problem old@example\.com: delivers to ghost@example\.com, which does not exist/, /^warning promo-2026@example\.com: expired on/, /^warning info@example\.com: delivers to bob@example\.com, a mailbox that may not receive mail/, /^warning newdomain\.org: Migadu's DNS diagnostics may report a problem/]) {
+  for (const expected of [/^problem newdomain\.org: domain state is inactive; failing DNS checks: verify \(missing\), spf \(missing\), mx \(missing\), dkim \(missing\)$/, /^problem postmaster@newdomain\.org: postmaster@ does not exist \(RFC 5321/, /^warning abuse@example\.com: abuse@ does not exist \(RFC 2142/, /^problem old@example\.com: delivers to ghost@example\.com, which does not exist$/, /^warning promo-2026@example\.com: expired on/, /^warning info@example\.com: delivers to bob@example\.com, a mailbox that may not receive mail/]) {
     assert.ok(findings.some((line: string) => expected.test(line)), `${expected} in\n${findings.join("\n")}`)
   }
+  assert.equal(findings.filter((line: string) => / newdomain\.org: /.test(line)).length, 1, "an inactive domain is one finding")
+  assert.ok(!findings.some((line: string) => /example\.com: Migadu's DNS/.test(line)), "example.com's DNS passes")
   assert.equal(findings.findIndex((line: string) => line.startsWith("warning")) > findings.findLastIndex((line: string) => line.startsWith("problem")), true, "problems first")
   assert.equal(h.prompts.length, 0, "reads never ask")
   const key = (await (await h.vault()).get("work", "api-key"))!

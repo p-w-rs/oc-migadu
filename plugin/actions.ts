@@ -2,7 +2,7 @@
 // permission it needs, plus read-only helpers for keeping an organization tidy (overview, find-address, audit,
 // snapshot).
 import type { MigaduApi } from "./api.js"
-import { MigaduApiError } from "./api.js"
+import { MigaduApiError, RateLimitedError } from "./api.js"
 import { address, addressList, domainName, external, localPart, passwordFields, PASSWORD_HELP, segment, withoutSecrets, type Account, type Capability } from "./model.js"
 
 export interface ActionContext { readonly api: MigaduApi; readonly account: Account; readonly signal?: AbortSignal }
@@ -60,7 +60,7 @@ const params = (properties: Record<string, unknown>, needed: string[] = []) => (
 const fieldsOf = (description: string) => ({ type: "object", additionalProperties: true, description })
 
 const DOMAIN_FIELDS = "Fields to set. Organizing (permission domains-write): description, tags (list). Mail flow (domains-admin): spam_aggressiveness, greylisting_enabled, subject_rewriting_enabled, junk_subject_keyword_spam, mx_proxy_enabled, sender_denylist, sender_allowlist, recipient_denylist, catchall_destinations, mailbox_default_incoming_limit, mailbox_default_outgoing_limit, mailbox_default_storage_limit, mailbox_default_sending_enabled, mailbox_default_receiving_enabled, mailbox_default_imap_enabled, mailbox_default_pop3_enabled, mailbox_default_managesieve_enabled."
-const MAILBOX_FIELDS = "Fields to set: name, is_internal (only Migadu's own servers may deliver to it), wildcard_sender, may_send, may_receive, may_access_imap, may_access_pop3, may_access_managesieve, password_recovery_email, spam_action, spam_aggressiveness, sender_denylist, sender_allowlist, recipient_denylist, delegations (other users who may access this mailbox), expires_on, remove_upon_expiry, daily_incoming_limit, daily_outgoing_limit, weekly_incoming_limit, weekly_outgoing_limit, monthly_incoming_limit, monthly_outgoing_limit. Not in Migadu's API documentation but used by its admin and third-party clients (may be ignored): autorespond_active, autorespond_subject, autorespond_body, autorespond_expires_on, footer_active, footer_plain_body, footer_html_body. Never a password."
+const MAILBOX_FIELDS = "Fields to set: name, is_internal (only Migadu's own servers may deliver to it), wildcard_sender, may_send, may_receive, may_access_imap, may_access_pop3, may_access_managesieve, password_recovery_email, spam_action, spam_aggressiveness, sender_denylist, sender_allowlist, recipient_denylist, delegations (other users who may access this mailbox), expires_on, remove_upon_expiry, daily_incoming_limit, daily_outgoing_limit, weekly_incoming_limit, weekly_outgoing_limit, monthly_incoming_limit, monthly_outgoing_limit. Third-party clients also send autorespond_active, autorespond_subject, autorespond_body, autorespond_expires_on, footer_active, footer_plain_body, footer_html_body, but Migadu's API neither documents nor returns them (Nov 2026), so a change to them cannot be checked here and may be ignored. Never a password."
 const IDENTITY_FIELDS = "Fields to set: name, may_send, may_receive, may_access_imap, may_access_pop3, may_access_managesieve, password_use (\"none\": a sender persona only; \"mailbox\": signs in with the mailbox password; \"custom\" needs its own password, which only the user sets). Never a password."
 const FORWARDING_FIELDS = "Fields to set: is_active, expires_on (future date YYYY-MM-DD), remove_upon_expiry."
 const ALIAS_FIELDS = "Fields to set: destinations (array or comma-separated; Migadu allows only addresses on the same domain), is_internal, expires_on, remove_upon_expiry."
@@ -69,13 +69,26 @@ const REWRITE_FIELDS = "Fields to set: name (renames the rewrite), local_part_ru
 // ------------------------------------------------------------------ compact views
 
 type Row = Record<string, unknown>
-const pick = (item: Row, keys: string[]) => Object.fromEntries(keys.filter(key => item[key] !== undefined && item[key] !== null && !(Array.isArray(item[key]) && (item[key] as unknown[]).length === 0) && item[key] !== "").map(key => [key, item[key]]))
+/** Usual values: compact views leave them out, so what is shown is what stands out (full=true shows every field). */
+const USUAL: Row = { is_active: true, is_internal: false, may_send: true, may_receive: true, wildcard_sender: false, can_send: true, can_receive: true, hosted_dns: false, remove_upon_expiry: false }
+const pick = (item: Row, keys: string[]) => Object.fromEntries(keys.filter(key => item[key] !== undefined && item[key] !== null && !(Array.isArray(item[key]) && (item[key] as unknown[]).length === 0) && item[key] !== "" && item[key] !== USUAL[key]).map(key => [key, item[key]]))
 const addressesOf = (value: unknown): string[] => Array.isArray(value) ? value.map(item => typeof item === "string" ? item : (item as Row)?.address as string).filter(Boolean) : []
+const localOfAddress = (value: string) => value.slice(0, value.lastIndexOf("@")).toLowerCase()
+/** YYYY-MM-DD from an ISO date (domain dates, expiry dates); mailbox dates are display strings such as 26/08/25 or 10:42. */
+const dateOnly = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : undefined
+const daysUntil = (date: string) => Math.round((Date.parse(`${date}T00:00:00Z`) - Date.now()) / 86_400_000)
+/** A forwarding's state in words; undefined when the answer has none of the fields it depends on. */
+function forwardingState(item: Row): string | undefined {
+  if (item.blocked_at) return `blocked since ${dateOnly(item.blocked_at) ?? String(item.blocked_at)}`
+  if ("confirmed_at" in item && !item.confirmed_at) return `waiting for confirmation${dateOnly(item.confirmation_sent_at) ? ` (asked ${dateOnly(item.confirmation_sent_at)})` : ""}`
+  if (item.is_active === false) return "paused"
+  return item.confirmed_at ? "active" : undefined
+}
 const compact = {
-  domain: (item: Row) => pick(item, ["name", "state", "description", "tags", "can_send", "can_receive", "hosted_dns", "catchall_destinations", "activated_at"]),
-  mailbox: (item: Row) => ({ ...pick(item, ["address", "name", "is_active", "is_internal", "may_send", "may_receive", "storage_usage", "password_recovery_email", "expires_on", "delegations"]), ...(addressesOf(item.identities).length && { identities: addressesOf(item.identities) }), ...(addressesOf(item.forwardings).length && { forwardings: addressesOf(item.forwardings) }) }),
+  domain: (item: Row) => ({ ...pick(item, ["name", "state", "description", "tags", "can_send", "can_receive", "hosted_dns", "catchall_destinations"]), ...(dateOnly(item.activated_at) && { activated_at: dateOnly(item.activated_at) }) }),
+  mailbox: (item: Row) => ({ ...pick(item, ["address", "name", "is_active", "is_internal", "may_send", "may_receive", "wildcard_sender", "password_recovery_email", "expires_on", "delegations"]), ...(typeof item.storage_usage === "number" && { storage_usage: `${item.storage_usage} GB` }), ...(addressesOf(item.identities).length && { identities: addressesOf(item.identities) }), ...(addressesOf(item.forwardings).length && { forwardings: addressesOf(item.forwardings) }) }),
   identity: (item: Row) => pick(item, ["address", "name", "may_send", "may_receive", "password_use"]),
-  forwarding: (item: Row) => pick(item, ["address", "is_active", "confirmed_at", "confirmation_sent_at", "blocked_at", "expires_on", "remove_upon_expiry"]),
+  forwarding: (item: Row) => ({ ...pick(item, ["address", "expires_on", "remove_upon_expiry"]), ...(forwardingState(item) && { state: forwardingState(item) }) }),
   alias: (item: Row) => pick(item, ["address", "destinations", "is_internal", "expires_on", "remove_upon_expiry"]),
   rewrite: (item: Row) => pick(item, ["name", "local_part_rule", "destinations", "order_num"]),
 }
@@ -106,13 +119,13 @@ const domainActions: Action[] = [
   },
   {
     name: "create-domain", group: "domains", changes: true,
-    summary: "Add a domain to the organization (inactive until its DNS records are set and it is activated). Uses external DNS and creates the required postmaster/abuse/admin addresses unless told otherwise.",
-    parameters: params({ domain: S.domain, create_default_addresses: { type: "boolean", description: "Create postmaster, abuse and admin addresses (default true; standards require them)" }, hosted_dns: { type: "boolean", description: "Migadu's DNS hosting (default false; Migadu recommends against it and plans to stop offering it)" }, description: { type: "string" }, tags: { type: "array", items: { type: "string" } } }, ["domain"]),
+    summary: "Add a domain to the organization (inactive until its DNS records are set and it is activated). Uses external DNS and asks Migadu to create its default addresses unless told otherwise.",
+    parameters: params({ domain: S.domain, create_default_addresses: { type: "boolean", description: "Ask Migadu to create its default addresses (default true; its API page names admin, postmaster and abuse, but which ones appear varies: run audit afterwards)" }, hosted_dns: { type: "boolean", description: "Migadu's DNS hosting (default false; Migadu recommends against it and plans to stop offering it)" }, description: { type: "string" }, tags: { type: "array", items: { type: "string" } } }, ["domain"]),
     capability: () => "domains-admin", describe: args => ({ operation: "add a domain", domain: args.domain }),
     run: async (ctx, args) => {
       const body = { name: domainOf(args), create_default_addresses: args.create_default_addresses !== false, hosted_dns: args.hosted_dns === true, ...(typeof args.description === "string" && { description: args.description }), ...(Array.isArray(args.tags) && { tags: args.tags }) }
       const created = withoutSecrets(await ctx.api.request<Row>("POST", "/domains", body, ctx.signal))
-      return { created, next: `Set the DNS records from domain-dns-records (domain=${body.name}) at your DNS provider, check with domain-diagnostics, then activate-domain.` }
+      return { created, next: `Set the DNS records from domain-dns-records (domain=${body.name}) at your DNS provider, check with domain-diagnostics, then activate-domain. Then run audit for the domain: it checks that postmaster@ and abuse@ exist.` }
     },
   },
   {
@@ -412,84 +425,190 @@ export function ruleMatches(rule: string, local: string): boolean {
   return pattern.test(local.toLowerCase())
 }
 
-const localOfAddress = (value: string) => value.slice(0, value.lastIndexOf("@")).toLowerCase()
-const dateOnly = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : undefined
-const daysUntil = (date: string) => Math.round((Date.parse(`${date}T00:00:00Z`) - Date.now()) / 86_400_000)
+const ROUTE_NOTE = "Order used: exact addresses (mailboxes, identities, aliases), then the part before + as a sub-address, then rewrites by order_num, then the catch-all. endsIn follows aliases, rewrites, identities and the catch-all on this domain to the mailboxes the mail ends up in; destinations on other domains are listed, not followed."
+const MAX_HOPS = 10
 
-/** How mail to an address is routed, from data already loaded. */
-export function route(data: DomainData, target: string): Row {
-  const local = localOfAddress(target)
-  const matches: Row[] = []
+/** One way an address is received: what to show, where mail goes next, and where it ends. */
+interface Hop { readonly row: Row; readonly next: readonly string[]; readonly lands?: string; readonly dead?: string; readonly copies: readonly string[] }
+interface Landing { readonly endsIn: Set<string>; readonly lost: string[]; readonly otherDomains: Set<string>; readonly copiesTo: Set<string> }
+
+/** Forwardings that copy mail now: confirmed, not paused or blocked (answers without those fields count). */
+const copiesOf = (mailbox: Row): string[] => (Array.isArray(mailbox.forwardings) ? mailbox.forwardings as unknown[] : []).flatMap(item => {
+  if (typeof item === "string") return [item]
+  const row = item as Row
+  return row && typeof row.address === "string" && !row.blocked_at && row.is_active !== false && (row.confirmed_at || !("confirmed_at" in row)) ? [row.address] : []
+})
+
+/** What receives a local part of this domain directly (one step, nothing followed). Without the catch-all, an address
+ * that nothing receives gives no step at all. */
+function hops(data: DomainData, local: string, catchall = true): Hop[] {
+  const found: Hop[] = []
   const exact = (candidate: string) => {
     for (const mailbox of data.mailboxes) {
-      if (String(mailbox.local_part ?? localOfAddress(String(mailbox.address ?? ""))).toLowerCase() === candidate) {
-        matches.push({ kind: "mailbox", address: mailbox.address, delivers: mailbox.may_receive === false ? "nowhere: this mailbox may not receive" : "into this mailbox", ...(addressesOf(mailbox.forwardings).length && { alsoForwardsTo: addressesOf(mailbox.forwardings) }), ...(mailbox.is_internal === true && { internalOnly: true }) })
+      const address = String(mailbox.address ?? "")
+      if (String(mailbox.local_part ?? localOfAddress(address)).toLowerCase() === candidate) {
+        const receives = mailbox.may_receive !== false
+        found.push({
+          row: { kind: "mailbox", address, delivers: receives ? "into this mailbox" : "nowhere: this mailbox may not receive", ...(addressesOf(mailbox.forwardings).length && { alsoForwardsTo: addressesOf(mailbox.forwardings) }), ...(mailbox.is_internal === true && { internalOnly: true }) },
+          next: [], copies: receives ? copiesOf(mailbox) : [], ...(receives ? { lands: address } : { dead: `${address} may not receive mail` }),
+        })
       }
       for (const identity of Array.isArray(mailbox.identities) ? mailbox.identities as unknown[] : []) {
         const identityAddress = typeof identity === "string" ? identity : String((identity as Row).address ?? "")
         if (identityAddress && localOfAddress(identityAddress) === candidate) {
           const receives = typeof identity === "object" && identity !== null ? (identity as Row).may_receive !== false : true
-          matches.push({ kind: "identity", address: identityAddress, of: mailbox.address, delivers: receives ? `into ${mailbox.address}` : "nowhere: this identity may not receive" })
+          found.push({ row: { kind: "identity", address: identityAddress, of: address, delivers: receives ? `into ${address}` : "nowhere: this identity may not receive" }, next: receives ? [address] : [], copies: [], ...(!receives && { dead: `${identityAddress} (an identity) may not receive mail` }) })
         }
       }
     }
     for (const alias of data.aliases) {
       if (String(alias.local_part ?? localOfAddress(String(alias.address ?? ""))).toLowerCase() === candidate) {
-        matches.push({ kind: "alias", address: alias.address, delivers: `to ${addressesOf(alias.destinations).join(", ") || "(no destinations)"}`, ...(alias.is_internal === true && { internalOnly: true }), ...(dateOnly(alias.expires_on) && { expiresOn: dateOnly(alias.expires_on) }) })
+        const destinations = addressesOf(alias.destinations)
+        found.push({ row: { kind: "alias", address: alias.address, delivers: `to ${destinations.join(", ") || "(no destinations)"}`, ...(alias.is_internal === true && { internalOnly: true }), ...(dateOnly(alias.expires_on) && { expiresOn: dateOnly(alias.expires_on) }) }, next: destinations, copies: [], ...(!destinations.length && { dead: `alias ${String(alias.address)} has no destinations` }) })
       }
     }
   }
   exact(local)
-  if (!matches.length && local.includes("+")) {
+  if (!found.length && local.includes("+")) {
     exact(local.slice(0, local.indexOf("+")))
-    for (const match of matches) match.via = "sub-address (the part after + is a tag)"
+    for (const hop of found) hop.row.via = "sub-address (the part after + is a tag)"
   }
-  if (!matches.length) {
+  if (!found.length) {
     const rewrite = [...data.rewrites].sort((a, b) => Number(a.order_num ?? 0) - Number(b.order_num ?? 0)).find(item => typeof item.local_part_rule === "string" && ruleMatches(item.local_part_rule, local))
-    if (rewrite) matches.push({ kind: "rewrite", name: rewrite.name, rule: rewrite.local_part_rule, delivers: `to ${addressesOf(rewrite.destinations).join(", ")}` })
+    if (rewrite) found.push({ row: { kind: "rewrite", name: rewrite.name, rule: rewrite.local_part_rule, delivers: `to ${addressesOf(rewrite.destinations).join(", ")}` }, next: addressesOf(rewrite.destinations), copies: [] })
   }
-  const catchall = addressesOf(data.domain.catchall_destinations)
-  if (!matches.length) matches.push(catchall.length ? { kind: "catch-all", delivers: `to ${catchall.join(", ")}` } : { kind: "none", delivers: "nowhere: Migadu rejects mail to this address (no mailbox, identity, alias, rewrite or catch-all)" })
-  return { address: target, routes: matches, note: "Order used: exact addresses (mailboxes, identities, aliases), then the part before + as a sub-address, then rewrites by order_num, then the catch-all." }
+  if (!found.length && catchall) {
+    const destinations = addressesOf(data.domain.catchall_destinations)
+    found.push(destinations.length
+      ? { row: { kind: "catch-all", delivers: `to ${destinations.join(", ")}` }, next: destinations, copies: [] }
+      : { row: { kind: "none", delivers: "nowhere: Migadu rejects mail to this address (no mailbox, identity, alias, rewrite or catch-all)" }, next: [], copies: [] })
+  }
+  return found
 }
 
-const REQUIRED_ADDRESSES = ["postmaster", "abuse"]
+function walk(data: DomainData, hop: Hop, out: Landing, path: readonly string[], done: Set<string>): void {
+  if (hop.lands) { out.endsIn.add(hop.lands); for (const copy of hop.copies) out.copiesTo.add(copy) }
+  if (hop.dead) out.lost.push(hop.dead)
+  for (const next of hop.next) follow(data, next, out, path, done)
+}
 
-/** Findings for one domain (no API calls; diagnostics are passed in). */
-export function auditDomain(data: DomainData, diagnostics?: unknown): Row[] {
+/** Follows a destination on this domain. The catch-all is not applied here: whether Migadu passes alias or rewrite
+ * destinations that do not exist to the catch-all is not documented. */
+function follow(data: DomainData, target: string, out: Landing, path: readonly string[], done: Set<string>): void {
+  const lower = target.toLowerCase()
+  if (!lower.endsWith(`@${String(data.domain.name).toLowerCase()}`)) { out.otherDomains.add(lower); return }
+  if (path.includes(lower)) { out.lost.push(`${[...path, lower].join(" → ")} goes in a circle`); return }
+  if (done.has(lower)) return
+  done.add(lower)
+  if (path.length >= MAX_HOPS) { out.lost.push(`${lower}: more than ${MAX_HOPS} steps, not followed further`); return }
+  const found = hops(data, localOfAddress(lower), false)
+  if (!found.length) out.lost.push(`${lower} does not exist${addressesOf(data.domain.catchall_destinations).length ? " (whether the catch-all takes it is not documented)" : ""}`)
+  for (const hop of found) walk(data, hop, out, [...path, lower], done)
+}
+
+function land(data: DomainData, from: string, first: readonly Hop[]): Landing {
+  const out: Landing = { endsIn: new Set(), lost: [], otherDomains: new Set(), copiesTo: new Set() }
+  const done = new Set<string>()
+  for (const hop of first) walk(data, hop, out, [from], done)
+  return out
+}
+
+/** How mail to an address is routed, from data already loaded: the first step (routes) and the mailboxes it ends in. */
+export function route(data: DomainData, target: string): Row {
+  const lower = target.toLowerCase()
+  const first = hops(data, localOfAddress(lower))
+  const out = land(data, lower, first)
+  return {
+    address: target, routes: first.map(hop => hop.row), endsIn: [...out.endsIn],
+    ...(out.lost.length && { lost: out.lost }), ...(out.otherDomains.size && { otherDomains: [...out.otherDomains] }), ...(out.copiesTo.size && { copiesTo: [...out.copiesTo] }),
+    note: ROUTE_NOTE,
+  }
+}
+
+/** A diagnostics answer: Migadu's overall status, each check's result, and the checks that did not pass. */
+export interface Diagnostics { readonly status?: string; readonly checks: Readonly<Record<string, string>>; readonly failing: readonly string[] }
+const PASSED = /^(ok|pass|passed|valid|success|found|true)$/i
+function verdict(value: unknown): string {
+  if (typeof value === "boolean") return value ? "ok" : "failed"
+  if (value && typeof value === "object") { const inner = (value as Row).status ?? (value as Row).result ?? (value as Row).state; return typeof inner === "string" ? inner : JSON.stringify(value).slice(0, 200) }
+  return String(value)
+}
+
+/** Reads Migadu's diagnostics, seen in Nov 2026 as {"status":"ok","checks":{"verify":"ok","nameservers":"ok","spf":"ok",
+ * "mx":"ok","dkim":"ok"}} (a list of {name, status} works too); undefined for any other shape. */
+export function readDiagnostics(value: unknown): Diagnostics | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const { status, checks } = value as Row
+  const results: Record<string, string> = {}
+  if (Array.isArray(checks)) { for (const item of checks) if (item && typeof item === "object" && typeof (item as Row).name === "string") results[String((item as Row).name)] = verdict(item) }
+  else if (checks && typeof checks === "object") for (const [check, result] of Object.entries(checks as Row)) results[check] = verdict(result)
+  if (!Object.keys(results).length && typeof status !== "string") return undefined
+  return { ...(typeof status === "string" && { status }), checks: results, failing: Object.keys(results).filter(check => !PASSED.test(results[check]!)) }
+}
+
+/** Addresses every domain should receive: postmaster@ is required, abuse@ expected. */
+const ROLE_ADDRESSES = [
+  { local: "postmaster", severity: "problem", why: "RFC 5321 §4.5.1 requires it on every domain that receives mail" },
+  { local: "abuse", severity: "warning", why: "RFC 2142 expects it for complaints, and Migadu's API page says it must exist" },
+] as const
+/** DNS checks whose failure stops mail from arriving or hurts its delivery. */
+const VITAL_CHECKS = new Set(["mx", "spf", "dkim"])
+type Severity = "problem" | "warning" | "info"
+
+/** Findings for one domain (no API calls; the diagnostics answer, or why it could not be read, is passed in). */
+export function auditDomain(data: DomainData, diagnostics?: unknown, diagnosticsError?: string): Row[] {
   const name = String(data.domain.name)
   const findings: Row[] = []
-  const add = (severity: "problem" | "warning" | "info", item: string, finding: string, fix?: string) => findings.push({ severity, domain: name, item, finding, ...(fix && { fix }) })
-  if (data.domain.state !== undefined && data.domain.state !== "active") add("problem", name, `domain state is ${String(data.domain.state)}`, "set the records from domain-dns-records, check domain-diagnostics, then activate-domain")
-  if (data.domain.can_receive === false) add("problem", name, "the domain cannot receive mail")
-  if (data.domain.can_send === false) add("warning", name, "the domain cannot send mail")
-  if (diagnostics !== undefined) {
-    // Migadu does not document the diagnostics format: words that usually mean a failed check are reported for a look.
+  const add = (severity: Severity, item: string, finding: string, fix?: string) => findings.push({ severity, domain: name, item, finding, ...(fix && { fix }) })
+  const dns = readDiagnostics(diagnostics)
+  const failing = dns?.failing ?? []
+  const failed = failing.map(check => `${check} (${dns!.checks[check]})`).join(", ")
+  const state = data.domain.state
+  if (state !== undefined && state !== "active") {
+    // One finding: an inactive domain neither sends nor receives, and what to do next depends on its DNS.
+    if (state === "inactive" && dns && !failing.length && (dns.status === undefined || PASSED.test(dns.status))) add("problem", name, "domain state is inactive; Migadu's DNS checks pass, so it can be activated", `activate-domain domain=${name} (asks the user)`)
+    else if (failing.length) add("problem", name, `domain state is ${String(state)}; failing DNS checks: ${failed}`, "set the records from domain-dns-records at the DNS host, check domain-diagnostics, then activate-domain")
+    else add("problem", name, `domain state is ${String(state)}`, state === "inactive" ? "set the records from domain-dns-records, check domain-diagnostics, then activate-domain" : "look at the domain in the Migadu admin (https://admin.migadu.com)")
+  } else {
+    if (data.domain.can_receive === false) add("problem", name, "the domain cannot receive mail", "look at the domain in the Migadu admin (https://admin.migadu.com)")
+    if (data.domain.can_send === false) add("warning", name, "the domain cannot send mail")
+    for (const severity of ["problem", "warning"] as const) {
+      const checks = failing.filter(check => VITAL_CHECKS.has(check.toLowerCase()) === (severity === "problem"))
+      if (checks.length) add(severity, name, `Migadu's DNS checks fail: ${checks.map(check => `${check} (${dns!.checks[check]})`).join(", ")}`, "compare domain-dns-records with the records at the DNS host and fix them; DNS changes can take a while to be visible")
+    }
+    if (dns && !failing.length && dns.status !== undefined && !PASSED.test(dns.status)) add("warning", name, `Migadu's DNS diagnostics report status ${dns.status}`, "compare domain-dns-records with domain-diagnostics")
+  }
+  if (diagnostics !== undefined && !dns) {
+    // An answer of a shape not seen before: words that usually mean a failed check are reported for a look.
     const text = JSON.stringify(diagnostics)
     if (/"(failed|failure|missing|error|invalid|wrong|fail|not_found|mismatch)"|"(status|result|state)"\s*:\s*"(?!ok|pass|passed|valid|success|found|match)/i.test(text)) add("warning", name, `Migadu's DNS diagnostics may report a problem: ${text.slice(0, 500)}`, "compare domain-dns-records with domain-diagnostics, then fix the records at the DNS host")
   }
-  // Every address that receives mail, for routing checks.
-  const known = new Set<string>()
-  const mailboxes = new Map<string, Row>()
-  for (const mailbox of data.mailboxes) {
-    known.add(String(mailbox.address ?? "").toLowerCase())
-    mailboxes.set(String(mailbox.address ?? "").toLowerCase(), mailbox)
-    for (const identity of addressesOf(mailbox.identities)) known.add(identity.toLowerCase())
-  }
-  for (const alias of data.aliases) known.add(String(alias.address ?? "").toLowerCase())
-  for (const required of REQUIRED_ADDRESSES) {
-    const routed = route(data, `${required}@${name}`).routes as Row[]
-    if (routed[0]?.kind === "none") add("problem", `${required}@${name}`, `${required}@ does not exist (RFC 2142 expects it; mail providers report problems there)`, `create-alias local_part=${required} destinations=<an admin mailbox>`)
-  }
+  if (diagnosticsError) add("info", name, `Migadu's DNS diagnostics could not be read: ${diagnosticsError}`)
   const catchall = addressesOf(data.domain.catchall_destinations)
-  if (catchall.length) add("info", name, `catch-all delivers every unknown address to ${catchall.join(", ")} (it also collects spam to guessed addresses)`)
-  const checkDestinations = (owner: string, list: string[]) => {
+  for (const role of ROLE_ADDRESSES) {
+    const target = `${role.local}@${name}`
+    const routed = route(data, target)
+    const kind = (routed.routes as Row[])[0]?.kind
+    if (kind === "none") add(role.severity, target, `${role.local}@ does not exist (${role.why})`, `create-alias local_part=${role.local} destinations=<an admin mailbox>`)
+    else if (!(routed.endsIn as string[]).length && routed.otherDomains === undefined) add(role.severity, target, `${role.local}@ reaches no mailbox: ${(routed.lost as string[] | undefined)?.join("; ") ?? "nothing receives it"} (${role.why})`, "point it at a mailbox that receives mail")
+    else if (kind === "catch-all") add("info", target, `${role.local}@ is received only through the catch-all`, `create-alias local_part=${role.local} destinations=<an admin mailbox>, so it keeps working without the catch-all`)
+  }
+  if (catchall.length) {
+    const ends = [...land(data, "the catch-all", [{ row: {}, next: catchall, copies: [] }]).endsIn].filter(item => !catchall.some(destination => destination.toLowerCase() === item.toLowerCase()))
+    // A note, not a fix: a catch-all is off until someone turns it on, so it is the user's choice.
+    add("info", name, `catch-all delivers every unknown address to ${catchall.join(", ")}${ends.length ? `, ending in ${ends.join(", ")}` : ""} (it also collects spam sent to guessed addresses)`)
+  }
+  const mailboxes = new Map(data.mailboxes.map(mailbox => [String(mailbox.address ?? "").toLowerCase(), mailbox]))
+  const checkDestinations = (owner: string, list: string[], fallback = true) => {
     for (const destination of list) {
       const lower = destination.toLowerCase()
-      if (lower.endsWith(`@${name}`) && !known.has(lower) && (route(data, lower).routes as Row[])[0]?.kind === "none") add("problem", owner, `delivers to ${destination}, which does not exist`, "point it at an existing mailbox or remove it")
+      if (!lower.endsWith(`@${name.toLowerCase()}`)) continue
+      const caught = fallback && catchall.length > 0
+      if (!hops(data, localOfAddress(lower), false).length) add(caught ? "warning" : "problem", owner, `delivers to ${destination}, which does not exist${caught ? " (only the catch-all might take it)" : ""}`, "point it at an existing mailbox or remove it")
       else if (mailboxes.get(lower)?.may_receive === false) add("warning", owner, `delivers to ${destination}, a mailbox that may not receive mail`, "point it at a mailbox that receives, or turn receiving back on")
     }
   }
+  checkDestinations("catch-all", catchall, false)
   for (const alias of data.aliases) {
     const destinations = addressesOf(alias.destinations)
     if (!destinations.length) add("problem", String(alias.address), "alias has no destinations")
@@ -497,7 +616,7 @@ export function auditDomain(data: DomainData, diagnostics?: unknown): Row[] {
     const expires = dateOnly(alias.expires_on)
     if (expires && daysUntil(expires) < 0) add("warning", String(alias.address), `expired on ${expires}${alias.remove_upon_expiry ? " (set to be removed)" : ""}`)
     else if (expires && daysUntil(expires) <= 14) add("info", String(alias.address), `expires on ${expires}${alias.remove_upon_expiry ? " and will be removed" : ""}`)
-    if (data.mailboxes.some(mailbox => String(mailbox.address).toLowerCase() === String(alias.address).toLowerCase())) add("warning", String(alias.address), "an alias and a mailbox share this address")
+    if (mailboxes.has(String(alias.address).toLowerCase())) add("warning", String(alias.address), "an alias and a mailbox share this address")
   }
   for (const rewrite of data.rewrites) checkDestinations(`rewrite ${String(rewrite.name)} (${String(rewrite.local_part_rule)})`, addressesOf(rewrite.destinations))
   for (const mailbox of data.mailboxes) {
@@ -539,7 +658,7 @@ const organizationActions: Action[] = [
     },
   },
   {
-    name: "find-address", group: "organization", summary: "Where mail to an address goes (mailbox, identity, alias, sub-address, rewrite, catch-all, or rejected), and what else uses it. Use before creating or removing addresses.",
+    name: "find-address", group: "organization", summary: "Where mail to an address goes: what receives it (mailbox, identity, alias, sub-address, rewrite, catch-all, or rejected), the mailboxes it ends in after following aliases and rewrites (endsIn), copies to other providers, and what delivers to it. Use before creating or removing addresses. Read-only; 4 requests.",
     parameters: params({ address: { type: "string", description: "e.g. bob@example.com or shop-amazon@example.com" } }, ["address"]), capability: () => "addresses-read",
     run: async (ctx, args) => {
       const target = address(args.address)
@@ -557,15 +676,19 @@ const organizationActions: Action[] = [
     },
   },
   {
-    name: "audit", group: "organization", summary: "Health check of the organization (or one domain): inactive domains, failing DNS, missing postmaster/abuse, aliases or rewrites pointing nowhere, expiring addresses, unconfirmed or blocked forwardings, risky settings. Read-only; about 4 requests per domain.",
+    name: "audit", group: "organization", summary: "Health check of the organization (or one domain): inactive domains (and whether they can be activated), failing DNS checks, missing postmaster@ (problem) or abuse@ (warning), aliases or rewrites pointing nowhere, where the catch-all ends, expiring addresses, unconfirmed or blocked forwardings, risky settings. Problems first, then warnings, then notes. Read-only; 1 + 4 requests per domain.",
     parameters: params({ domain: S.domain, dns: { type: "boolean", description: "Include Migadu's DNS diagnostics (default true; one more request per domain)" } }), capability: () => "domains-read",
     run: async (ctx, args) => {
       const findings: Row[] = []
       const domains = await domainsFor(ctx, args)
       for (const domain of domains) {
         const data = await load(ctx, domain)
-        const diagnostics = args.dns === false ? undefined : await ctx.api.request("GET", `${dpath(String(domain.name))}/diagnostics`, undefined, ctx.signal).catch(error => ({ error: (error as Error).message }))
-        findings.push(...auditDomain(data, diagnostics))
+        let diagnostics: unknown, diagnosticsError: string | undefined
+        if (args.dns !== false) {
+          try { diagnostics = await ctx.api.request("GET", `${dpath(String(domain.name))}/diagnostics`, undefined, ctx.signal) }
+          catch (error) { if (error instanceof RateLimitedError || ctx.signal?.aborted) throw error; diagnosticsError = (error as Error).message }
+        }
+        findings.push(...auditDomain(data, diagnostics, diagnosticsError))
       }
       const order = { problem: 0, warning: 1, info: 2 } as Record<string, number>
       findings.sort((a, b) => (order[String(a.severity)] ?? 3) - (order[String(b.severity)] ?? 3))

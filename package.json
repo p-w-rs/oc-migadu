@@ -1,0 +1,64 @@
+{
+  "name": "oc-migadu",
+  "version": "1.0.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "description": "Migadu email hosting for OpenCode agents: domains, mailboxes, identities, aliases, forwardings and rewrites with per-account permissions, an organization audit and built-in know-how",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/p-w-rs/oc-migadu.git"
+  },
+  "homepage": "https://github.com/p-w-rs/oc-migadu#readme",
+  "bugs": {
+    "url": "https://github.com/p-w-rs/oc-migadu/issues"
+  },
+  "exports": {
+    ".": "./plugin/index.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "plugin/*.ts",
+    "plugin/*.tsx",
+    "plugin/*.svg",
+    "plugin/assets.d.ts",
+    "!plugin/*.test.ts",
+    "!plugin/test*.ts",
+    "dist/gui-experimental.cjs",
+    "vendor",
+    "scripts/*.mjs",
+    "docs",
+    "README.md",
+    "pixi.toml",
+    "pixi.lock",
+    "npm-shrinkwrap.json",
+    "tsconfig.json",
+    "vite.config.ts",
+    "skill"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test plugin/*.test.ts scripts/*.test.ts",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "jsonc-parser": "3.3.1",
+    "oc-secure-kit": "file:vendor/oc-secure-kit-1.3.0.tgz"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.4.2",
+    "@types/node": "24.10.0",
+    "solid-js": "1.9.18",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3",
+    "vite": "8.3.6",
+    "vite-plugin-solid": "2.11.15"
+  }
+}

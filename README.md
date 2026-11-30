@@ -4,7 +4,7 @@
 activation), mailboxes, identities, aliases, forwardings and rewrites, plus helpers that keep an organization
 tidy — an overview, "where does mail to this address go?", an audit and a full snapshot. Agents never see your API
 key or any mailbox password. By default, deleting, changing how mail flows, and copying mail to other domains ask
-first. macOS and Linux; the current OpenCode (2.4.2) and Pixi.
+first. macOS and Linux; the current OpenCode (2.4.3) and Pixi.
 
 ## Accounts and keys
 
@@ -81,7 +81,7 @@ total. Change the limit with the plugin option `requestLimit` (requests per 2 mi
 
 ## Install
 
-Requires the current [OpenCode](https://opencode.ai) (2.4.2; CLI or Desktop) and [Pixi](https://pixi.sh); macOS or Linux.
+Requires the current [OpenCode](https://opencode.ai) (2.4.3; CLI or Desktop) and [Pixi](https://pixi.sh); macOS or Linux.
 
 ```sh
 pixi exec git clone https://github.com/p-w-rs/oc-migadu.git && cd oc-migadu   # git from conda-forge

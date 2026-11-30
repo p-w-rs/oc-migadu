@@ -100,7 +100,8 @@ test("set up an account; the inventory shows domains; reads run without prompts;
   const connected = await h.rpc().setKey({ id: "work", key: fake.keyFor() })
   assert.equal(connected.domains, 2)
   const description = h.tools.get("migadu_list")!.description
-  assert.match(description, /work \(admin@example\.com\): 2 domains: example\.com \(active, 2 mailboxes, 4 aliases, 1 rewrites\); newdomain\.org \(inactive, 0 mailboxes, 0 aliases\)/)
+  assert.match(description, /work \(admin@example\.com\): 2 domains: example\.com \(active\); newdomain\.org \(inactive\)/)
+  assert.doesNotMatch(description, /\d+ mailboxes|\d+ aliases/, "counts stay out of the tool description (it would break every session's prompt cache)")
   const list = await h.call("migadu_list", {})
   assert.equal(list.accounts[0].domains.length, 2)
   assert.equal(list.accounts[0].youMay["mailboxes-delete"], "ask")

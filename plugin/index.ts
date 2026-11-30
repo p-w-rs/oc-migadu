@@ -85,8 +85,15 @@ export function createPlugin(): Plugin.Plugin {
           skillReady = true
         } catch (error) { warn("skill not registered", error) }
 
+        // Reload only when a tool description would change, not for every refresh of live numbers: each
+        // change of the tool list makes providers re-read whole conversations.
         let reloading: Promise<void> | undefined
+        const shown = () => JSON.stringify(tools.map(tool => tool.description()))
+        let lastShown = shown()
         registrations.push({ dispose: service.store.onChange(() => {
+          const now = shown()
+          if (now === lastShown) return
+          lastShown = now
           reloading ??= Promise.resolve()
             .then(() => Promise.all([ctx.tool.reload(), skillReady ? ctx.skill.reload() : undefined]))
             .then(() => {}).catch(error => warn("tool reload failed", error)).finally(() => { reloading = undefined })

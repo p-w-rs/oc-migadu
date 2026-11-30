@@ -5,7 +5,7 @@ import { API_KEY, DEFAULT_API, SECRET_NAMES, address, domainName, segment, type 
 import { AccountStore } from "./store.js"
 
 export const PLUGIN_ID = "oc-migadu"
-export const VERSION = "1.0.2"
+export const VERSION = "1.0.3"
 /** Domains whose mailbox, alias and rewrite counts a full check collects (3 requests each). */
 const COUNTED_DOMAINS = 5
 /** A full check (with counts) at most this often, shared by every OpenCode window through the local state file. */

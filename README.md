@@ -37,7 +37,7 @@ Migadu, through the actions and through `migadu_rest` alike.
 
 | Tool | |
 |---|---|
-| `migadu_list` | Accounts, their domains with state and counts, the request budget, and what the agent may do; the inventory is also in the tool description |
+| `migadu_list` | Accounts, their domains with state and counts, the request budget, and what the agent may do; the tool description lists the accounts and domains (no counts, so it stays fixed and prompt caching keeps working) |
 | `migadu_find_actions` / `migadu_run` | 38 actions: every API operation on domains, mailboxes, identities, forwardings, aliases and rewrites, plus `overview`, `find-address`, `audit` and `snapshot` |
 | `migadu_rest` | Any path of the Migadu API, still checked against the permissions |
 | `migadu_account_upsert` / `_remove`, `migadu_request_key`, `migadu_request_password`, `migadu_refresh` | Setup; the two `request` tools tell the user what to enter where |

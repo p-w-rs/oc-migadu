@@ -173,6 +173,6 @@ test("inventory: accounts, keys and domains at a glance", () => {
   assert.match(inventory([], {}, new Set()), /No Migadu accounts are configured yet/)
   const accounts = [{ id: "work", email: "admin@example.com", updatedAt: "" }, { id: "home", email: "me@home.example", updatedAt: "" }]
   const text = inventory(accounts, { work: { checkedAt: "x", domains: [{ name: "example.com", state: "active", mailboxes: 2, aliases: 4, rewrites: 1 }, { name: "newdomain.org", state: "inactive" }] } }, new Set(["work"]))
-  assert.match(text, /work \(admin@example\.com\): 2 domains: example\.com \(active, 2 mailboxes, 4 aliases, 1 rewrites\); newdomain\.org \(inactive\)/)
+  assert.match(text, /work \(admin@example\.com\): 2 domains: example\.com \(active\); newdomain\.org \(inactive\)/, "names and state only: counts change too often for a tool description")
   assert.match(text, /home \(me@home\.example\): no API key yet \(migadu_request_key\)/)
 })

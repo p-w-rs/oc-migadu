@@ -28,19 +28,20 @@ export const USAGE = [
   "Never handle passwords: new mailboxes get an invitation email (password_recovery_email); the user sets passwords in Settings → Migadu. Deleting a mailbox deletes its mail: prefer disabling it or an alias.",
 ].join("\n")
 
+// The tool description carries only facts that rarely change. Every change of a tool description makes providers
+// re-read every session's whole conversation, so live numbers stay in the tool's result.
 function describeDomains(discovery: Discovery | undefined): string {
   const domains = discovery?.domains ?? []
   if (!domains.length) return "no domains"
   const one = (domain: NonNullable<Discovery["domains"]>[number]) => {
-    const counts = [domain.mailboxes !== undefined && `${domain.mailboxes} mailboxes`, domain.aliases !== undefined && `${domain.aliases} aliases`, domain.rewrites ? `${domain.rewrites} rewrites` : undefined].filter(Boolean).join(", ")
-    return `${domain.name} (${[domain.state ?? "?", counts].filter(Boolean).join(", ")})`
+    return `${domain.name} (${domain.state ?? "?"})`
   }
   return `${domains.length} domain${domains.length === 1 ? "" : "s"}: ${domains.slice(0, 12).map(one).join("; ")}${domains.length > 12 ? `; …and ${domains.length - 12} more` : ""}`
 }
 
 export function inventory(accounts: readonly Account[], discovery: Record<string, Discovery>, signedIn: ReadonlySet<string>): string {
   if (!accounts.length) return "No Migadu accounts are configured yet. Create one with migadu_account_upsert (id and the Migadu login email), then migadu_request_key."
-  return ["Migadu accounts (each is a Migadu login; its API key is never shown):", ...accounts.map(account => {
+  return ["Migadu accounts (each is a Migadu login; its API key is never shown; migadu_list shows mailbox and alias counts):", ...accounts.map(account => {
     const found = discovery[account.id]
     const state = !signedIn.has(account.id) ? "no API key yet (migadu_request_key)" : found?.checkedAt ? describeDomains(found) : "connected"
     return `  ${account.id} (${account.email}): ${state}${account.label ? ` — ${account.label}` : ""}${found?.error ? ` [problem: ${found.error.slice(0, 160)}]` : ""}`

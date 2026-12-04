@@ -79,6 +79,12 @@ minutes**, for all accounts and all OpenCode windows on this computer together, 
 costs. The background inventory check (domains plus counts for up to 5 domains) runs at most every half hour in
 total. Change the limit with the plugin option `requestLimit` (requests per 2 minutes).
 
+## In the terminal
+
+The OpenCode TUI has the same view: type `/migadu` (or pick it in the command palette,
+Ctrl-P). It shows your Migadu logins, their API keys, mailbox passwords, the default account, permissions, and export and import. Secrets are typed into a masked field and go straight to the plugin,
+as in the desktop app; the agent only learns that they are set. The desktop app is unchanged.
+
 ## Install
 
 Requires the current [OpenCode](https://opencode.ai) (2.4.3; CLI or Desktop) and [Pixi](https://pixi.sh); macOS or Linux.

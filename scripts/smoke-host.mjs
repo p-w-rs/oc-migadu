@@ -14,7 +14,7 @@ import { normalizeAccount } from "../plugin/model.ts"
 import { MigaduService } from "../plugin/service.ts"
 import { startFakeMigadu } from "../plugin/testmigadu.ts"
 
-const OPENCODE_VERSION = "2.4.3"
+const OPENCODE_VERSION = "2.4.5"
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const cliPackage = `@opencode/cli-${process.platform}-${process.arch}`
 const binary = path.join(root, ".local", `host-${OPENCODE_VERSION}`, "node_modules", cliPackage, "bin", "opencode")

@@ -58,9 +58,11 @@ const calls = [
   { name: "migadu_list", input: {} },
   { name: "migadu_run", input: { action: "audit", arguments: { domain: "example.com" } } },
   { name: "migadu_run", input: { action: "create-alias", arguments: { domain: "example.com", local_part: "abuse", destinations: ["alice@example.com"] } } },
+  { name: "migadu_list", input: {} },
   { name: "migadu_run", input: { action: "create-mailbox", arguments: { domain: "example.com", local_part: "dave", name: "Dave", password_recovery_email: "dave@home.example", fields: { password: "Sup3r_s3cr3T" } } } },
   { name: "migadu_run", input: { action: "delete-alias", arguments: { domain: "example.com", local_part: "old" } } },
   { name: "migadu_run", input: { action: "find-address", arguments: { address: "abuse@example.com" } } },
+  { name: "migadu_list", input: {} },
 ]
 const toolResults = []
 const descriptions = []
@@ -122,10 +124,16 @@ try {
   assert.equal(calls.length, 0, "every scripted call was made")
   assert.ok(stdout.includes("OC_MIGADU_SMOKE_COMPLETE"), "run completed")
   assert.doesNotMatch(stderr, /\[oc-migadu\] (disabled|could not|tool reload failed|skill not registered|redaction skipped)/, "no plugin warnings")
-  assert.match(descriptions[0], /work \(admin@example\.com\): 2 domains: example\.com \(active, 2 mailboxes, 4 aliases, 1 rewrites\)/, "inventory in the tool description")
-  assert.match(descriptions.at(-1), /example\.com \(active, 2 mailboxes, 4 aliases/, "counts follow the changes (one alias in, one out)")
+  assert.match(descriptions[0], /work \(admin@example\.com\): 2 domains: example\.com \(active\); newdomain\.org \(inactive\)/, "inventory in the tool description")
+  assert.doesNotMatch(descriptions.at(-1), /\d+ mailboxes|\d+ aliases|\d+ rewrites/, "counts stay out of the tool description (a change would re-read the whole cached request)")
+  assert.equal(descriptions.at(-1), descriptions[0], "the description stays the same while the counts change")
   assert.match(prompts[0], /migadu/, "the migadu skill is offered")
   const all = toolResults.join("\n")
+  const lists = toolResults.filter(result => result.includes('"requestBudget"'))
+  assert.equal(lists.length, 3, "three migadu_list results")
+  assert.match(lists[0], /"name": "example\.com",\s*"state": "active",[\s\S]*?"mailboxes": 2,\s*"aliases": 4,\s*"rewrites": 1/, "migadu_list shows the counts")
+  const aliases = text => Number(/"name": "example\.com"[\s\S]*?"aliases": (\d+)/.exec(text)?.[1])
+  assert.deepEqual(lists.map(aliases), [4, 5, 4], "counts follow the changes (one alias in, one out)")
   assert.match(all, /abuse@ does not exist/, "the audit ran")
   assert.ok(migadu.domains.get("example.com").aliases.has("abuse"), "the alias was created")
   assert.match(all, /Agents never set passwords/, "the password was refused")

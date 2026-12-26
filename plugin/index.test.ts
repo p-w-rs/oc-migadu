@@ -1,6 +1,6 @@
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
@@ -211,11 +211,15 @@ test("passwords are set by the user in OpenCode; export, import and forgetting a
   assert.equal(state.defaults["mailboxes-delete"], "ask")
   await h.rpc().setCells({ changes: [{ entity: "work", capability: "forwardings-write", effect: "deny", agent: "*" }] })
   const exported = await h.rpc().exportBundle({ passphrase: "export passphrase 1" })
+  const bundleDir = await mkdtemp(join(tmpdir(), "bundle-"))
+  const bundlePath = join(bundleDir, exported.name)
+  await writeFile(bundlePath, exported.content)
   assert.deepEqual(exported.counts, { accounts: 1, secrets: 1 })
   const other = await host()
   const preview = await other.rpc().previewImport({ content: exported.content, passphrase: "export passphrase 1" })
   assert.deepEqual(preview.accounts, [{ id: "work", status: "added" }])
-  await other.rpc().applyImport({ content: exported.content, passphrase: "export passphrase 1", mode: "merge" })
+  await other.rpc().applyImport({ path: bundlePath, passphrase: "export passphrase 1", mode: "merge" })
+  await rm(bundleDir, { recursive: true, force: true })
   assert.equal((await other.call("migadu_list", {})).accounts[0].domains.length, 2, "the imported key works on the new install")
   assert.equal((await other.rpc().state({})).cells.work["*"]["forwardings-write"], "deny")
   await h.rpc().signOut({ id: "work" })

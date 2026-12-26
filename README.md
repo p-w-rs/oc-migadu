@@ -9,7 +9,8 @@ first. macOS and Linux; the current OpenCode (2.5.1) and Pixi.
 ## Accounts and keys
 
 Each account here is one Migadu login (the email you sign in to admin.migadu.com with). Create an API key while
-signed in with that login (**My Account → API Keys**, e.g. named "OpenCode"), then enter it in **Settings → Migadu**
+signed in with that login (**My Account → API Keys**, e.g. named "OpenCode"),
+then enter it in **Settings › Accounts › Migadu**
 (**Add account** asks for the login, then the key) or in a terminal:
 
 ```sh
@@ -24,7 +25,7 @@ Removing an account here does not delete the key in Migadu.
 
 Agents never set or see passwords. New mailboxes get an invitation: Migadu emails the person's current address
 (`password_recovery_email`), and they choose their own password. To set a password yourself, use **Set password** on
-the account in **Settings → Migadu**, or:
+the account in **Settings › Accounts › Migadu**, or:
 
 ```sh
 pixi run password-set work alice@example.com   # asks twice with echo off; sent straight to Migadu, not stored
@@ -67,8 +68,9 @@ and forwardings (each read, change, delete), other API paths, and edit/remove ac
 descriptions, and changes to mailboxes, aliases, identities and rewrites run; deletes, mail-flow settings (adding or
 activating a domain, spam, greylisting, catch-all, allow/deny lists, mailbox defaults), forwardings or anything else
 that sends mail to another domain, and unknown writes ask. A mailbox delete prompt shows how much mail it holds and
-its identities and forwardings. Every cell is editable in the GUI (`/migadu`, the Review-pane **+** menu, or
-**Settings → Migadu**); **Allow always** on a prompt writes allow. Migadu's own roles still apply.
+its identities and forwardings. Every cell is editable in the Migadu tab of **Settings › Accounts**
+in the Desktop app, or with `/migadu` in the terminal; **Allow always** on a prompt writes allow. Migadu's own
+roles still apply.
 
 ## Migadu's request limit
 
@@ -83,7 +85,7 @@ total. Change the limit with the plugin option `requestLimit` (requests per 2 mi
 
 The OpenCode TUI has the same view: type `/migadu` (or pick it in the command palette,
 Ctrl-P). It shows your Migadu logins, their API keys, mailbox passwords, the default account, permissions, and export and import. Secrets are typed into a masked field and go straight to the plugin,
-as in the desktop app; the agent only learns that they are set. The desktop app is unchanged.
+as in the desktop app; the agent only learns that they are set.
 
 ## Install
 
@@ -94,7 +96,8 @@ pixi exec git clone https://github.com/p-w-rs/oc-migadu.git && cd oc-migadu   # 
 pixi run --locked install          # runs the tests, then installs a verified snapshot
 ```
 
-OpenCode picks up the change by itself (or use `/reload`). Then open **Settings → Migadu** (or `/migadu` in a session)
+OpenCode picks up the change by itself (or use `/reload`).
+Then open **Settings › Accounts › Migadu** (or `/migadu` in a session)
 and add an account, or from a terminal: `pixi run key-set <name> <migadu login>`. Agents can also set things up when
 you ask ("connect my Migadu account"); the key itself is always entered by you.
 

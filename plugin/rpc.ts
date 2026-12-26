@@ -1,6 +1,8 @@
 import type { Rpc } from "@opencode/plugin/rpc"
 
 const output = {} as const
+/** A handler that throws answers with its message (shown to the user), not the server's generic "RPC call failed". */
+const errors = { failed: { type: "object" } } as const
 const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false }) as const
 const sessionID = { type: "string", minLength: 1, maxLength: 200 }
 const id = { type: "string", minLength: 1, maxLength: 64 }
@@ -9,25 +11,25 @@ const email = { type: "string", minLength: 3, maxLength: 320 }
 export const MigaduRpc = {
   id: "oc-migadu.admin",
   methods: {
-    state: { input: object({ sessionID }), output },
+    state: { input: object({ sessionID }), output, errors },
     setCells: {
       input: object({
         expectedRevision: { type: "integer", minimum: 0 }, sessionID,
         changes: { type: "array", maxItems: 200, items: object({ entity: { type: "string" }, capability: { type: "string" }, effect: { enum: ["allow", "ask", "deny", null] }, agent: { type: "string" }, session: { type: "boolean" } }, ["entity", "capability", "effect"]) },
       }, ["changes"]),
-      output,
+      output, errors,
     },
-    createAccount: { input: object({ id, email }, ["id", "email"]), output },
-    setEmail: { input: object({ id, email }, ["id", "email"]), output },
-    setKey: { input: object({ id, key: { type: "string", minLength: 1, maxLength: 4096 } }, ["id", "key"]), output },
-    setPassword: { input: object({ id, address: email, password: { type: "string", minLength: 1, maxLength: 1024 } }, ["id", "address", "password"]), output },
-    removeAccount: { input: object({ id }, ["id"]), output },
-    refresh: { input: object({ id }, ["id"]), output },
-    signOut: { input: object({ id }, ["id"]), output },
-    setDefault: { input: object({ id: { type: ["string", "null"] } }, ["id"]), output },
-    exportBundle: { input: object({ passphrase: { type: "string" } }, ["passphrase"]), output },
-    previewImport: { input: object({ content: { type: "string", maxLength: 67108864 }, passphrase: { type: "string" } }, ["content", "passphrase"]), output },
-    applyImport: { input: object({ content: { type: "string", maxLength: 67108864 }, passphrase: { type: "string" }, mode: { enum: ["merge", "replace"] } }, ["content", "passphrase", "mode"]), output },
+    createAccount: { input: object({ id, email }, ["id", "email"]), output, errors },
+    setEmail: { input: object({ id, email }, ["id", "email"]), output, errors },
+    setKey: { input: object({ id, key: { type: "string", minLength: 1, maxLength: 4096 } }, ["id", "key"]), output, errors },
+    setPassword: { input: object({ id, address: email, password: { type: "string", minLength: 1, maxLength: 1024 } }, ["id", "address", "password"]), output, errors },
+    removeAccount: { input: object({ id }, ["id"]), output, errors },
+    refresh: { input: object({ id }, ["id"]), output, errors },
+    signOut: { input: object({ id }, ["id"]), output, errors },
+    setDefault: { input: object({ id: { type: ["string", "null"] } }, ["id"]), output, errors },
+    exportBundle: { input: object({ passphrase: { type: "string" }, save: { type: "boolean" } }, ["passphrase"]), output, errors },
+    previewImport: { input: object({ content: { type: "string", maxLength: 67108864 }, path: { type: "string", minLength: 1, maxLength: 4000 }, passphrase: { type: "string" } }, ["passphrase"]), output, errors },
+    applyImport: { input: object({ content: { type: "string", maxLength: 67108864 }, path: { type: "string", minLength: 1, maxLength: 4000 }, passphrase: { type: "string" }, mode: { enum: ["merge", "replace"] } }, ["passphrase", "mode"]), output, errors },
   },
   events: {},
 } as const satisfies Rpc.PortableDefinition
